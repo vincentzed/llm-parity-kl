@@ -320,6 +320,9 @@ def test_sglang_image_prompts_capture_and_gate(tmp_path: Path) -> None:
         assert rep_clean["candidates"][1]["decode_tf"]["cache_hit_pct"] == 100.0
         ok_bad, _ = evaluate_gate(compare_results("ref", ref, [("rep", load("rep")), ("bad", load("bad"))]), require_decode_tf=True)
         assert not ok_bad
+        # an engine that writes different text must not fail the image prefill check by itself
+        clean = rep_clean["candidates"][1]["prefill"]
+        assert clean["fwd_mean"] < 0.05, clean
     finally:
         for srv in (s_ref, s_clean, s_bad):
             srv.shutdown()

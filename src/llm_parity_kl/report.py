@@ -61,9 +61,18 @@ def compare_results(
 
     has_d_ref = report["reference"]["has_decode_tf"]
 
+    images = ref.get("images") or [0] * n_prompts
+
+    def _prefill_rows(cand: dict[str, Any], i: int, win: int) -> tuple[list[Any], list[Any]]:
+        # An image prompt's prefill window holds only output positions. Each engine's own output (B) differs, so compare
+        # the reference's B with the candidate's prefill of the reference output (C): the same tokens at every position.
+        if images[i] and "C" in cand:
+            return ref["B"][i]["top"], cand["C"][i]["top"]
+        return ref["B"][i]["top"][:win], cand["B"][i]["top"][:win]
+
     for name, cand in candidates:
         win = min(ref["win"], cand["win"])
-        per_p = [position_divergences(ref["B"][i]["top"][:win], cand["B"][i]["top"][:win]) for i in range(n_prompts)]
+        per_p = [position_divergences(*_prefill_rows(cand, i, win)) for i in range(n_prompts)]
         prefill_summary = summarize_arrays(
             np.concatenate([x[0] for x in per_p]),
             np.concatenate([x[1] for x in per_p]),
