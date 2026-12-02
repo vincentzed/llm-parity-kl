@@ -18,6 +18,8 @@ dependencies = [
 prompts = [
     "datasets>=2.18",
     "transformers>=4.40",
+    "jinja2>=3.1",  # chat templates (prompts-mm)
+    "pillow>=10",  # image datasets (prompts-mm)
 ]
 dev = [
     "pytest>=8.0",
