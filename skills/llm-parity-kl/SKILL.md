@@ -50,6 +50,16 @@ If you already have a local JSONL of prompts (`{"text": "..."}`):
 llm-parity-kl prompts --model <hf-model> --jsonl prompts.jsonl --text-field text --out kl/prompts.json
 ```
 
+For a vision model, also build an **image prompt set** and capture/gate it separately (text KL never runs the vision encoder):
+
+```bash
+llm-parity-kl prompts-mm --model <hf-model> --trust-remote-code --out kl/prompts-mm.json  # 8 MMMU-Pro rows, 2 with 2+ images
+```
+
+Each entry is `{"input_ids", "image_data"}`: the model's chat template renders one image placeholder per image, and every
+request sends the same images, so the server expands them identically in both engines. SGLang backend only. Prefill
+windows cover only the output positions of an image prompt; decode-mode teacher forcing (Phase D) is the main signal.
+
 ### Step 2: Capture the reference baseline + its noise-floor repeat
 
 Start the baseline server (default upstream SGLang / vLLM / HF-backed reference) and capture `ref`:

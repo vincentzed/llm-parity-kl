@@ -33,6 +33,7 @@ class Backend(Protocol):
         max_new_tokens: int,
         logprob_start_len: int,
         topk: int,
+        image_data: list[str] | None = None,
     ) -> GenerateResult: ...
 
 
@@ -62,8 +63,9 @@ class SGLangBackend:
         max_new_tokens: int,
         logprob_start_len: int,
         topk: int,
+        image_data: list[str] | None = None,
     ) -> GenerateResult:
-        body = {
+        body: dict[str, Any] = {
             "input_ids": input_ids,
             "sampling_params": {
                 "temperature": 0.0,
@@ -75,6 +77,9 @@ class SGLangBackend:
             "logprob_start_len": logprob_start_len,
             "top_logprobs_num": topk,
         }
+        if image_data:
+            # input_ids carry one image placeholder per image; the server's processor expands them
+            body["image_data"] = image_data
         r = self.session.post(f"{self.url}/generate", json=body, timeout=self.timeout)
         r.raise_for_status()
         data = r.json()
@@ -133,7 +138,10 @@ class OpenAIBackend:
         max_new_tokens: int,
         logprob_start_len: int,
         topk: int,
+        image_data: list[str] | None = None,
     ) -> GenerateResult:
+        if image_data:
+            raise ValueError("image prompts need --backend sglang (/v1/completions takes no images)")
         echo = max_new_tokens == 0
         body: dict[str, Any] = {
             "model": self.model,

@@ -46,6 +46,15 @@ llm-parity-kl prompts \
   --out kl/prompts.json
 ```
 
+   For a vision model, also build an image prompt set and gate it as its own run (SGLang backend):
+
+```bash
+llm-parity-kl prompts-mm --model <hf-model-or-path> --trust-remote-code --out kl/prompts-mm.json
+```
+
+   Entries are `{"input_ids", "image_data"}`: one image placeholder per image from the model's chat template; the server
+   expands them. Prefill windows cover only output positions for image prompts; Phase D is the main signal.
+
 2. **Capture the baseline and a relaunched baseline repeat (noise floor):**
 
 ```bash

@@ -7,7 +7,7 @@ import json
 
 from .backends import make_backend
 from .capture import capture_run
-from .prompts import build_prompts_from_texts, load_texts_from_jsonl, save_prompts
+from .prompts import build_mm_prompts, build_prompts_from_texts, load_texts_from_jsonl, save_prompts
 from .report import compare_results, evaluate_gate, format_report, load_result
 
 
@@ -43,6 +43,32 @@ def _cmd_prompts(args: argparse.Namespace) -> int:
         raise SystemExit("No prompts matched the requested length ranges.")
     save_prompts(prompts, args.out)
     print(f"wrote {len(prompts)} prompts to {args.out}: lengths={[len(p) for p in prompts]}")
+    return 0
+
+
+def _cmd_prompts_mm(args: argparse.Namespace) -> int:
+    try:
+        from datasets import load_dataset
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise SystemExit("Install prompt extras first: uv pip install 'llm-parity-kl[prompts]'") from exc
+
+    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
+    ds = load_dataset(args.dataset, args.config, split=args.split)
+    prompts = build_mm_prompts(
+        ds,
+        tok,
+        count=args.count,
+        multi=args.multi,
+        image_fields=tuple(args.image_fields.split(",")),
+        text_fields=tuple(args.text_fields.split(",")),
+        seed=args.seed,
+    )
+    if not prompts:
+        raise SystemExit(f"No rows with images in {args.dataset} (image fields {args.image_fields}).")
+    save_prompts(prompts, args.out)
+    print(f"wrote {len(prompts)} image prompts to {args.out}: images={[len(p['image_data']) for p in prompts]}, "
+          f"lengths={[len(p['input_ids']) for p in prompts]} (before image expansion)")
     return 0
 
 
@@ -130,9 +156,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--trust-remote-code", action="store_true")
     sp.set_defaults(func=_cmd_prompts)
 
+    si = sub.add_parser("prompts-mm", help="Build a reproducible image prompt set (SGLang backend only)")
+    si.add_argument("--model", required=True, help="HF tokenizer ID or local path (its chat template renders the images)")
+    si.add_argument("--out", required=True, help="Output prompts.json path")
+    si.add_argument("--dataset", default="MMMU/MMMU_Pro")
+    si.add_argument("--config", default="standard (10 options)")
+    si.add_argument("--split", default="test")
+    si.add_argument("--image-fields", default="image_1,image_2,image_3,image_4,image_5,image_6,image_7")
+    si.add_argument("--text-fields", default="question,options")
+    si.add_argument("--count", type=int, default=8)
+    si.add_argument("--multi", type=int, default=2, help="How many of --count have 2+ images")
+    si.add_argument("--seed", type=int, default=35)
+    si.add_argument("--trust-remote-code", action="store_true")
+    si.set_defaults(func=_cmd_prompts_mm)
+
     sc = sub.add_parser("capture", help="Capture prefill + decode teacher-forced logprobs from a server")
     sc.add_argument("--url", required=True, help="Base server URL (e.g. http://127.0.0.1:30000)")
-    sc.add_argument("--prompts", required=True, help="Path to prompts.json (list of token-ID lists)")
+    sc.add_argument("--prompts", required=True,
+                    help='Path to prompts.json: token-ID lists, or {"input_ids", "image_data"} entries from prompts-mm')
     sc.add_argument("--out", required=True, help="Output result.json path")
     sc.add_argument("--ref", default=None, help="Reference result.json (enables Phase C + Phase D on ref tokens)")
     sc.add_argument("--backend", choices=("sglang", "openai"), default="sglang")

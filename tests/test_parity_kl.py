@@ -15,7 +15,7 @@ from llm_parity_kl.backends import OpenAIBackend, SGLangBackend
 from llm_parity_kl.capture import capture_run
 from llm_parity_kl.cli import main as cli_main
 from llm_parity_kl.metrics import build_union_distributions, position_divergences, self_kit
-from llm_parity_kl.prompts import build_prompts_from_texts
+from llm_parity_kl.prompts import build_mm_prompts, build_prompts_from_texts
 from llm_parity_kl.report import compare_results, evaluate_gate, format_report
 
 
@@ -89,6 +89,9 @@ def test_prompt_builder_selects_short_and_long_deterministically() -> None:
     assert [len(x) for x in p1] == [45, 45, 15, 18] or [len(x) for x in p1] == [45, 45, 18, 15]
 
 
+IMG_TOKEN, IMG_PAD = 7, 4
+
+
 def _start_mock_sglang(noise: float = 0.0) -> http.server.HTTPServer:
     cache: set[tuple[int, ...]] = set()
 
@@ -103,6 +106,11 @@ def _start_mock_sglang(noise: float = 0.0) -> http.server.HTTPServer:
                 return
             req = json.loads(raw)
             ids = req["input_ids"]
+            imgs = req.get("image_data") or []
+            if imgs:  # like SGLang: each placeholder (id 7) becomes IMG_PAD pad tokens keyed on the image
+                assert ids.count(IMG_TOKEN) == len(imgs), "one placeholder per image"
+                it = iter(imgs)
+                ids = [x for t in ids for x in ([1000 + sum(map(ord, next(it))) % 50] * IMG_PAD if t == IMG_TOKEN else [t])]
             new = req["sampling_params"]["max_new_tokens"]
             k = req.get("top_logprobs_num", 10)
 
@@ -285,3 +293,80 @@ def test_openai_backend_e2e_capture_and_compare(tmp_path: Path) -> None:
     finally:
         s_ref.shutdown()
         s_noisy.shutdown()
+
+
+def test_sglang_image_prompts_capture_and_gate(tmp_path: Path) -> None:
+    s_ref, s_clean, s_bad = _start_mock_sglang(0.0), _start_mock_sglang(0.02), _start_mock_sglang(1.2)
+    try:
+        prompts = [
+            {"input_ids": [1, IMG_TOKEN, 2, 3, 4, 5], "image_data": ["data:image/png;base64,AAA"]},
+            {"input_ids": [1, IMG_TOKEN, IMG_TOKEN, 8, 9, 10], "image_data": ["data:image/png;base64,BBB", "data:image/png;base64,CC"]},
+            list(range(50, 70)),  # text prompts can sit in the same file
+        ]
+        paths = {n: tmp_path / f"{n}.json" for n in ("ref", "rep", "clean", "bad")}
+        kw = {"new_tokens": 6, "win": 6, "topk": 8, "decode_tf_steps": 5}
+        capture_run(SGLangBackend(f"http://127.0.0.1:{s_ref.server_address[1]}"), prompts, str(paths["ref"]), **kw)
+        for name, srv in (("rep", s_ref), ("clean", s_clean), ("bad", s_bad)):
+            capture_run(SGLangBackend(f"http://127.0.0.1:{srv.server_address[1]}"), prompts, str(paths[name]), ref_path=str(paths["ref"]), **kw)
+        ref = json.loads(paths["ref"].read_text())
+        assert ref["images"] == [1, 2, 0]
+        assert ref["image_token_offsets"] == [IMG_PAD - 1, 2 * (IMG_PAD - 1), 0]
+        assert ref["lens"] == [6, 6, 20]
+        assert [len(b["top"]) for b in ref["B"]] == [6, 6, 12]  # image prompts: output positions only
+        load = lambda n: json.loads(paths[n].read_text())
+        rep_clean = compare_results("ref", ref, [("rep", load("rep")), ("clean", load("clean"))])
+        ok, failures = evaluate_gate(rep_clean, require_decode_tf=True)
+        assert ok, failures
+        assert rep_clean["candidates"][1]["decode_tf"]["cache_hit_pct"] == 100.0
+        ok_bad, _ = evaluate_gate(compare_results("ref", ref, [("rep", load("rep")), ("bad", load("bad"))]), require_decode_tf=True)
+        assert not ok_bad
+    finally:
+        for srv in (s_ref, s_clean, s_bad):
+            srv.shutdown()
+
+
+def test_reference_with_other_images_is_rejected(tmp_path: Path) -> None:
+    srv = _start_mock_sglang(0.0)
+    try:
+        b = SGLangBackend(f"http://127.0.0.1:{srv.server_address[1]}")
+        ref_p = tmp_path / "ref.json"
+        capture_run(b, [{"input_ids": [1, IMG_TOKEN, 2], "image_data": ["x"]}], str(ref_p), new_tokens=3, win=3, topk=8, decode_tf_steps=2)
+        with pytest.raises(ValueError, match="images"):
+            capture_run(b, [[1, IMG_TOKEN, 2]], str(tmp_path / "c.json"), ref_path=str(ref_p), new_tokens=3, win=3, topk=8, decode_tf_steps=2)
+    finally:
+        srv.shutdown()
+
+
+def test_openai_backend_refuses_images() -> None:
+    with pytest.raises(ValueError, match="--backend sglang"):
+        OpenAIBackend("http://127.0.0.1:9", model="m").generate([1, 7], 1, -1, 8, image_data=["x"])
+
+
+def test_mm_prompt_builder_renders_placeholders_deterministically() -> None:
+    class FakeImage:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def convert(self, mode: str) -> FakeImage:
+            return self
+
+        def save(self, buf, format: str) -> None:
+            buf.write(self.tag.encode())
+
+    class FakeTokenizer:
+        def apply_chat_template(self, msgs, tokenize, add_generation_prompt):
+            parts = msgs[0]["content"]
+            return "".join("#" if p["type"] == "image" else p["text"] for p in parts) + ">"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [IMG_TOKEN if c == "#" else ord(c) for c in text]
+
+    rows = [{"question": f"q{i}", "options": "['a','b']", "image_1": FakeImage(f"i{i}"), "image_2": FakeImage("j") if i % 3 == 0 else None}
+            for i in range(12)] + [{"question": "no image", "image_1": None}]
+    a = build_mm_prompts(rows, FakeTokenizer(), count=4, multi=1, image_fields=("image_1", "image_2"), seed=3)
+    b = build_mm_prompts(rows, FakeTokenizer(), count=4, multi=1, image_fields=("image_1", "image_2"), seed=3)
+    assert a == b and len(a) == 4
+    assert [len(p["image_data"]) for p in a] == [1, 1, 1, 2]
+    for p in a:
+        assert p["input_ids"].count(IMG_TOKEN) == len(p["image_data"])
+        assert all(u.startswith("data:image/png;base64,") for u in p["image_data"])
