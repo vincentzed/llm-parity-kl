@@ -75,7 +75,7 @@ def _cmd_prompts_mm(args: argparse.Namespace) -> int:
 def _cmd_capture(args: argparse.Namespace) -> int:
     with open(args.prompts) as f:
         prompts = json.load(f)
-    backend = make_backend(args.backend, url=args.url, model=args.model, api_key=args.api_key)
+    backend = make_backend(args.backend, url=args.url, model=args.model, api_key=args.api_key, token_ids=args.token_ids)
     res = capture_run(
         backend=backend,
         prompts=prompts,
@@ -179,6 +179,12 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--backend", choices=("sglang", "openai"), default="sglang")
     sc.add_argument("--model", default=None, help="Model name (required for --backend openai)")
     sc.add_argument("--api-key", default=None, help="Optional Bearer API key for --backend openai")
+    sc.add_argument(
+        "--token-ids",
+        action="store_true",
+        help="--backend openai on vLLM: key top-K by token ID (return_tokens_as_token_ids) so the result compares "
+        "with SGLang-backend captures",
+    )
     sc.add_argument("--new-tokens", type=int, default=256)
     sc.add_argument("--win", type=int, default=512)
     sc.add_argument("--topk", type=int, default=50)

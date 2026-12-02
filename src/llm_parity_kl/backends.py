@@ -103,14 +103,19 @@ class OpenAIBackend:
     """OpenAI-compatible /v1/completions backend (vLLM, TRT-LLM, llama.cpp, SGLang OAI).
 
     Uses token-ID prompts (`prompt: list[int]`) when supported by vLLM/SGLang/TRT-LLM,
-    and keys top-K entries by stable token string or integer ID.
+    and keys top-K entries by stable token string or integer ID. With token_ids=True (vLLM's
+    `return_tokens_as_token_ids`), entries come back as "token_id:<n>" and are keyed by the integer, so the
+    result compares directly with an SGLang-backend capture (cross-engine reference).
     """
 
     name = "openai"
 
-    def __init__(self, url: str, model: str, api_key: str | None = None, timeout: float = 3600.0) -> None:
+    def __init__(
+        self, url: str, model: str, api_key: str | None = None, timeout: float = 3600.0, token_ids: bool = False
+    ) -> None:
         self.url = url.rstrip("/")
         self.model = model
+        self.token_ids = token_ids
         self.timeout = timeout
         self.session = requests.Session()
         if api_key:
@@ -127,10 +132,17 @@ class OpenAIBackend:
                 pass
 
     @staticmethod
-    def _pack_oai_top(raw_top: list[dict[str, float] | None] | None) -> list[list[list[Any]]]:
+    def _key(tok: Any) -> Any:
+        """"token_id:123" (vLLM return_tokens_as_token_ids) -> 123; anything else unchanged."""
+        if isinstance(tok, str) and tok.startswith("token_id:"):
+            return int(tok[9:])
+        return tok
+
+    @classmethod
+    def _pack_oai_top(cls, raw_top: list[dict[str, float] | None] | None) -> list[list[list[Any]]]:
         if not raw_top:
             return []
-        return [[[k, float(v)] for k, v in row.items()] if row else [] for row in raw_top]
+        return [[[cls._key(k), float(v)] for k, v in row.items()] if row else [] for row in raw_top]
 
     def generate(
         self,
@@ -152,6 +164,8 @@ class OpenAIBackend:
             "echo": echo,
             "ignore_eos": True,
         }
+        if self.token_ids:
+            body["return_tokens_as_token_ids"] = True
         endpoint = f"{self.url}/v1/completions" if not self.url.endswith("/v1") else f"{self.url}/completions"
         r = self.session.post(endpoint, json=body, timeout=self.timeout)
         r.raise_for_status()
@@ -182,7 +196,7 @@ class OpenAIBackend:
         out_ids = [int(x) for x in (choice.get("token_ids") or [])]
         if not out_ids:
             # Fall back to token strings if server omits integer token_ids
-            out_ids = toks  # type: ignore[assignment]
+            out_ids = [self._key(t) for t in toks]
         return GenerateResult(
             output_ids=out_ids,
             output_lp=[None if v is None else float(v) for v in tok_lps],
@@ -195,11 +209,13 @@ class OpenAIBackend:
         )
 
 
-def make_backend(name: str, url: str, model: str | None = None, api_key: str | None = None) -> Backend:
+def make_backend(
+    name: str, url: str, model: str | None = None, api_key: str | None = None, token_ids: bool = False
+) -> Backend:
     if name == "sglang":
         return SGLangBackend(url)
     if name == "openai":
         if not model:
             raise ValueError("--model is required when --backend openai is used")
-        return OpenAIBackend(url, model=model, api_key=api_key)
+        return OpenAIBackend(url, model=model, api_key=api_key, token_ids=token_ids)
     raise ValueError(f"Unsupported backend: {name!r} (expected 'sglang' or 'openai')")

@@ -109,6 +109,11 @@ Key flags:
 - `--decode-tf-steps 64` (default `64` forced decode steps/prompt = `1,024` steps on 16 prompts)
 - `--win 512` (prefill evaluation window on the last 512 prompt tokens)
 
+**Cross-engine reference (e.g. vLLM vs SGLang):** capture vLLM with `--backend openai --model <name> --token-ids`
+(start vLLM with `--max-logprobs 50`). Token IDs make its top-K line up with SGLang-backend captures; without the flag the
+keys are token text and never match. Cross-engine KL sits above either engine's own noise, so read it with `compare`
+against the other engine's distance, not with `gate`.
+
 ### Step 4: Compare and gate
 
 Print the full 3-section report (Prefill TF, Short/Long & Early/Late breakdown, Decode-Mode TF + prefix-cache verification):

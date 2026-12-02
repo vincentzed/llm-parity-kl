@@ -181,6 +181,7 @@ def _start_mock_openai(noise: float = 0.0) -> http.server.HTTPServer:
             ids = req["prompt"]
             new = req["max_tokens"]
             k = req.get("logprobs", 8)
+            name = (lambda t: f"token_id:{t}") if req.get("return_tokens_as_token_ids") else (lambda t: f"tok_{t}")
 
             hit = 0
             for length in range(len(ids), 0, -1):
@@ -193,13 +194,13 @@ def _start_mock_openai(noise: float = 0.0) -> http.server.HTTPServer:
             def dist_dict(pos: int) -> dict[str, float]:
                 logits = [3.0 - 0.55 * j + (noise if j == 1 else 0.0) for j in range(min(k, 8))]
                 lps = _softmax_logprobs(logits)
-                return {f"tok_{100 + ((pos + j) % 60)}": lps[j] for j in range(len(lps))}
+                return {name(100 + ((pos + j) % 60)): lps[j] for j in range(len(lps))}
 
             if req.get("echo"):
                 top_lps = [dist_dict(idx) for idx in range(len(ids))]
                 tok_lps = [None if idx == 0 else -0.4 for idx in range(len(ids))]
                 resp = {
-                    "choices": [{"logprobs": {"tokens": [f"tok_{x}" for x in ids], "token_logprobs": tok_lps, "top_logprobs": top_lps}}],
+                    "choices": [{"logprobs": {"tokens": [name(x) for x in ids], "token_logprobs": tok_lps, "top_logprobs": top_lps}}],
                     "usage": {"prompt_tokens": len(ids), "prompt_tokens_details": {"cached_tokens": hit}},
                 }
             else:
@@ -209,8 +210,7 @@ def _start_mock_openai(noise: float = 0.0) -> http.server.HTTPServer:
                 resp = {
                     "choices": [
                         {
-                            "token_ids": out_ids,
-                            "logprobs": {"tokens": [f"tok_{x}" for x in out_ids], "token_logprobs": tok_lps, "top_logprobs": top_lps},
+                            "logprobs": {"tokens": [name(x) for x in out_ids], "token_logprobs": tok_lps, "top_logprobs": top_lps},
                         }
                     ],
                     "usage": {"prompt_tokens": len(ids), "prompt_tokens_details": {"cached_tokens": hit}},
@@ -370,3 +370,26 @@ def test_mm_prompt_builder_renders_placeholders_deterministically() -> None:
     for p in a:
         assert p["input_ids"].count(IMG_TOKEN) == len(p["image_data"])
         assert all(u.startswith("data:image/png;base64,") for u in p["image_data"])
+
+
+def test_vllm_token_ids_capture_compares_with_sglang_reference(tmp_path: Path) -> None:
+    """Cross-engine reference: an OpenAI-backend capture with token IDs lines up with an SGLang-backend capture."""
+    s_sgl, s_vllm, s_vllm_off = _start_mock_sglang(0.0), _start_mock_openai(0.0), _start_mock_openai(0.9)
+    try:
+        prompts = [list(range(1, 16)), list(range(30, 45))]
+        kw = {"new_tokens": 5, "win": 5, "topk": 8, "decode_tf_steps": 4}
+        ref_p, same_p, off_p, text_p = (tmp_path / f"{n}.json" for n in ("sgl", "vllm", "vllm_off", "vllm_text"))
+        capture_run(SGLangBackend(f"http://127.0.0.1:{s_sgl.server_address[1]}"), prompts, str(ref_p), **kw)
+        url = f"http://127.0.0.1:{s_vllm.server_address[1]}"
+        capture_run(OpenAIBackend(url, model="m", token_ids=True), prompts, str(same_p), ref_path=str(ref_p), **kw)
+        capture_run(OpenAIBackend(f"http://127.0.0.1:{s_vllm_off.server_address[1]}", model="m", token_ids=True), prompts, str(off_p), ref_path=str(ref_p), **kw)
+        capture_run(OpenAIBackend(url, model="m"), prompts, str(text_p), ref_path=str(ref_p), **kw)
+        ref = json.loads(ref_p.read_text())
+        rep = compare_results("sgl", ref, [(n, json.loads(p.read_text())) for n, p in (("same", same_p), ("off", off_p), ("text", text_p))])
+        same, off, text = (c["decode_tf"] for c in rep["candidates"])
+        assert same["fwd_mean"] < 1e-9 and same["top1_diff_pct"] == 0.0  # same distribution, keys line up
+        assert off["fwd_mean"] > 0.02  # a real difference still shows
+        assert text["fwd_mean"] > 1.0  # without token IDs the keys never match: why the flag exists
+    finally:
+        for srv in (s_sgl, s_vllm, s_vllm_off):
+            srv.shutdown()
